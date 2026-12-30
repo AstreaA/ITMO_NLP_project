@@ -12,6 +12,7 @@ from matplotlib.ticker import MaxNLocator
 
 from prepare_data import DATA_DIR, read_jsonl
 from pricing import MODEL_PRICING, reprice_calls
+from run_experiment import tokenize
 
 
 METRICS = (
@@ -28,6 +29,7 @@ PLOT_METRICS = {
     "estimated_cost_usd": ("Стоимость, центы", 100),
 }
 MODES = ("full", "summary")
+MODE_LABELS = ("Полная история", "С резюме")
 REPORT_METRICS = (
     ("elapsed_seconds", "Время API, секунды", 1, 0),
     ("estimated_cost_usd", "Расчётная стоимость, центы", 100, 2),
@@ -80,6 +82,47 @@ def compare_totals(rows):
     return comparison
 
 
+def contains_match(answer, references):
+    """Match any complete non-empty reference as a contiguous sequence of EM tokens."""
+    words = tokenize(answer)
+    for reference in references:
+        target = tokenize(reference)
+        size = len(target)
+        if size and any(words[i:i + size] == target for i in range(len(words) - size + 1)):
+            return True
+    return False
+
+
+def count_matches(rows):
+    scores = {"Exact Match": Counter(), "Contains Match": Counter()}
+    available = 0
+    for row in rows:
+        for mode in MODES:
+            run = row["modes"][mode]
+            exact = run["answer_exact_match"]
+            if not isinstance(exact, bool):
+                raise ValueError(f"Invalid Exact Match for {row['id']}, mode {mode}.")
+            scores["Exact Match"][mode] += exact
+            # Public report files omit the texts and may provide the precomputed flag.
+            if "answer" in run and "answers" in row:
+                contains = contains_match(run["answer"], row["answers"])
+                if "answer_contains_match" in run and run["answer_contains_match"] is not contains:
+                    raise ValueError(f"Stale Contains Match for {row['id']}, mode {mode}.")
+            elif "answer_contains_match" in run:
+                contains = run["answer_contains_match"]
+            else:
+                continue
+            if not isinstance(contains, bool) or (exact and not contains):
+                raise ValueError(f"Inconsistent Contains Match for {row['id']}, mode {mode}.")
+            available += 1
+            scores["Contains Match"][mode] += contains
+    if not available:
+        del scores["Contains Match"]
+    elif available != len(rows) * len(MODES):
+        raise ValueError("Contains Match is missing for some answers.")
+    return scores
+
+
 def summarize(rows):
     compressed = [row for row in rows if row["modes"]["summary"]["first_summary"] is not None]
     summary_calls = [
@@ -100,9 +143,7 @@ def summarize(rows):
             ),
         }
 
-    exact_matches = {
-        mode: sum(row["modes"][mode]["answer_exact_match"] for row in rows) for mode in MODES
-    }
+    matches = count_matches(rows)
     all_evidence_found = sum(
         bool(row["supporting_ids"])
         and set(row["supporting_ids"]).issubset(row["retrieved_supporting_ids"])
@@ -122,7 +163,8 @@ def summarize(rows):
             "calls": len(summary_calls),
             **{metric: sum(call[metric] for call in summary_calls) for metric in METRICS},
         },
-        "answer_exact_matches": exact_matches,
+        "answer_exact_matches": matches["Exact Match"],
+        "answer_contains_matches": matches.get("Contains Match"),
         "questions_with_all_supporting_passages_found": all_evidence_found,
         "break_even": break_even,
     }
@@ -250,7 +292,7 @@ def plot_report_time_and_cost(interval, count, comparison, maxima, path):
     figure.suptitle(f"Интервал суммаризации {interval} (число задач: {count})")
     for axis, (metric, label, scale, decimals) in zip(axes, REPORT_METRICS, strict=True):
         values = [comparison[metric][f"{mode}_total"] * scale for mode in MODES]
-        bars = axis.bar(["Полная история", "С резюме"], values, width=0.55, color=["C0", "C1"])
+        bars = axis.bar(MODE_LABELS, values, width=0.55, color=["C0", "C1"])
         labels = [f"{value:.{decimals}f}" for value in values]
         savings_percent = comparison[metric]["savings_percent"]
         if savings_percent is not None:
@@ -263,7 +305,82 @@ def plot_report_time_and_cost(interval, count, comparison, maxima, path):
     plt.close(figure)
 
 
-def write_report_figures(paths, output_dir, pricing_model):
+def load_answer_quality(runs, verdicts_path=None):
+    scores = {interval: count_matches(rows) for interval, rows in runs.items()}
+    if len({tuple(group) for group in scores.values()}) != 1:
+        raise ValueError("Contains Match is missing for some intervals.")
+    if verdicts_path is None:
+        return scores
+
+    # A question may have a different full-history answer in each replay.
+    expected = {(interval, row["id"]): row for interval, rows in runs.items() for row in rows}
+    for group in scores.values():
+        group["LLM-as-a-Judge"] = Counter()
+    judges = set()
+    for item in read_jsonl(verdicts_path):
+        interval = item["summary_every"]
+        if interval not in runs:
+            continue
+        key = (interval, item["id"])
+        row = expected.pop(key, None)
+        if row is None:
+            raise ValueError(f"Duplicate or unexpected judge result for interval and question {key}.")
+        for mode in MODES:
+            answer = item["modes"][mode]
+            exact = row["modes"][mode]["answer_exact_match"]
+            if not isinstance(exact, bool) or answer["answer_exact_match"] is not exact:
+                raise ValueError(f"Exact Match mismatch for {key}, mode {mode}.")
+            if answer["verdict"] not in ("CORRECT", "INCORRECT"):
+                raise ValueError(f"Invalid judge verdict for {key}, mode {mode}.")
+            judges.add((item["judge_model"], answer["response_model"]))
+            scores[interval]["LLM-as-a-Judge"][mode] += answer["verdict"] == "CORRECT"
+    if expected:
+        raise ValueError(f"Missing {len(expected)} judge results, including {next(iter(expected))}.")
+    if len(judges) != 1:
+        raise ValueError("Expected one judge model for all answers.")
+    return scores
+
+
+def plot_report_quality(scores, count, path):
+    intervals = list(scores)
+    single = len(intervals) == 1
+    metrics = tuple(scores[intervals[0]])
+    width = 3.6 * len(metrics) + 0.6
+    figure, axes = plt.subplots(1, len(metrics), figsize=(width, 3.7), sharey=True, squeeze=False)
+    axes = axes[0]
+    axes[0].set_ylim(0, count * 1.10)
+    axes[0].yaxis.set_major_locator(MaxNLocator(nbins=6, integer=True, steps=[1, 2, 5, 10]))
+    for axis, metric in zip(axes, metrics, strict=True):
+        for i, mode in enumerate(MODES):
+            values = [scores[n][metric][mode] for n in intervals]
+            if single:
+                positions = [i]
+                labels = [f"{v}%" if count == 100 else f"{v} ({v / count:.1%})".replace(".", ",") for v in values]
+            else:
+                positions = [j + (i - 0.5) * 0.36 for j in range(len(intervals))]
+                labels = [str(v) for v in values]
+            bars = axis.bar(positions, values, width=0.55 if single else 0.34, color=f"C{i}", label=MODE_LABELS[i])
+            axis.bar_label(bars, labels=labels, padding=3)
+        axis.set_title(metric)
+        if single:
+            axis.set_xticks([0, 1], MODE_LABELS)
+        else:
+            axis.set_xticks(range(len(intervals)), intervals)
+        axis.grid(axis="y", alpha=0.3)
+        axis.set_axisbelow(True)
+
+    axes[0].set_ylabel("Доля зачтённых ответов, %" if single and count == 100 else f"Зачтено ответов из {count}")
+    if single:
+        figure.suptitle(f"Качество ответов при интервале суммаризации {intervals[0]}")
+    else:
+        figure.legend(*axes[0].get_legend_handles_labels(), loc="upper center", ncols=2, frameon=False)
+        figure.supxlabel("Интервал суммаризации, шаги", fontsize=10, y=0.025)
+    figure.tight_layout(rect=(0, 0, 1, 1 if single else 0.93))
+    figure.savefig(path, dpi=270)
+    plt.close(figure)
+
+
+def write_report_figures(paths, output_dir, pricing_model, verdicts_path=None):
     runs = {}
     reference = None
     for path in paths:
@@ -282,6 +399,15 @@ def write_report_figures(paths, output_dir, pricing_model):
     runs = dict(sorted(runs.items()))
     if any(not any(row["modes"]["summary"]["first_summary"] for row in rows) for rows in runs.values()):
         raise ValueError("Expected at least one trajectory with a summary at each interval.")
+    parents = {path.resolve().parent for path in paths}
+    if verdicts_path is None and len(parents) == 1:
+        folder = parents.pop()
+        if folder == DATA_DIR / "report_results":
+            folder = DATA_DIR
+        saved = folder / "judge" / "verdicts.jsonl"
+        if saved.is_file():
+            verdicts_path = saved
+    quality = load_answer_quality(runs, verdicts_path)
     comparisons = {interval: compare_totals(rows) for interval, rows in runs.items()}
     maxima = {
         metric: max(stats[metric][f"{mode}_total"] for stats in comparisons.values() for mode in MODES)
@@ -291,7 +417,17 @@ def write_report_figures(paths, output_dir, pricing_model):
     plot_report_tokens(runs, comparisons, output_dir / "tokens.png")
     for interval, stats in comparisons.items():
         plot_report_time_and_cost(interval, len(runs[interval]), stats, maxima, output_dir / f"time_and_cost_every{interval}.png")
-    print(f"Saved {len(runs) + 1} report figures in {output_dir}")
+    figures = len(runs) + 1
+    count = len(next(iter(runs.values())))
+    if len(runs) > 1:
+        plot_report_quality(quality, count, output_dir / "quality.png")
+        figures += 1
+    for interval, scores in quality.items():
+        plot_report_quality({interval: scores}, count, output_dir / f"quality_every{interval}.png")
+        figures += 1
+        for metric, values in scores.items():
+            print(f"Every {interval}, {metric}: full={values['full']}/{count}, summary={values['summary']}/{count}")
+    print(f"Saved {figures} report figures in {output_dir}")
 
 
 def write_analysis(results_path, rows, output_dir, pricing_model):
@@ -313,13 +449,18 @@ def write_analysis(results_path, rows, output_dir, pricing_model):
         )
     exact = stats["answer_exact_matches"]
     print(f"Exact answers: full={exact['full']}/{stats['questions']}, summary={exact['summary']}/{stats['questions']}")
+    contains = stats["answer_contains_matches"]
+    if contains is not None:
+        count = stats["questions"]
+        print(f"Contains Match: full={contains['full']}/{count}, summary={contains['summary']}/{count}")
     print(f"Saved {summary_path} and {plot_path}")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("results", nargs="*", type=Path, help="Results JSONL (one file per interval with --report)")
-    parser.add_argument("--report", action="store_true", help="Draw the combined token figure and per-interval report figures")
+    parser.add_argument("--report", action="store_true", help="Draw report figures across summary intervals")
+    parser.add_argument("--verdicts", type=Path, help="Judge JSONL for quality figures with --report")
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument(
         "--pricing-model", choices=tuple(MODEL_PRICING),
@@ -330,11 +471,13 @@ def main():
     if args.report:
         output_dir = args.output_dir or paths[0].parent / "report_figures"
         try:
-            write_report_figures(paths, output_dir, args.pricing_model)
+            write_report_figures(paths, output_dir, args.pricing_model, args.verdicts)
         except (OSError, KeyError, ValueError) as exc:
             parser.error(str(exc))
         return
 
+    if args.verdicts:
+        parser.error("--verdicts requires --report.")
     if len(paths) != 1:
         parser.error("Pass a single results file or use --report for multiple intervals.")
     results_path = paths[0]

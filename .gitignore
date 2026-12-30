@@ -3,6 +3,9 @@ old_report
 .env
 __pycache__
 /data/*
+!/data/judge/
+/data/judge/*
+!/data/judge/verdicts.jsonl
 !/data/report_results/
 /data/report_results/*
 !/data/report_results/results_every[468].jsonl
